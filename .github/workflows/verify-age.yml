@@ -1,0 +1,82 @@
+name: Verify age v1.4.0
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify release proofs and test Linux encryption
+        shell: bash
+        env:
+          GOENV: 'off'
+          GOTOOLCHAIN: local
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GONOSUMDB: ''
+          GOPRIVATE: ''
+          GONOPROXY: ''
+          GOINSECURE: ''
+          CGO_ENABLED: '0'
+        run: |
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          export GOBIN="$work/bin" GOMODCACHE="$work/modules" GOCACHE="$work/go-cache"
+          go version
+          go install sigsum.org/sigsum-go/cmd/sigsum-verify@v0.13.1
+          go version -m "$GOBIN/sigsum-verify"
+          sha256sum "$GOBIN/sigsum-verify"
+          cat > age-sigsum-key.pub <<'KEYS'
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS
+          KEYS
+          base=https://dl.filippo.io/age/v1.4.0
+          for platform in windows linux; do
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 90 -o "$platform.archive" "$base?for=$platform/amd64"
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 90 -o "$platform.proof" "$base?for=$platform/amd64&proof"
+            "$GOBIN/sigsum-verify" -k age-sigsum-key.pub -P sigsum-generic-2025-1 "$platform.proof" < "$platform.archive"
+            sha256sum "$platform.archive" "$platform.proof"
+            echo "Sigsum PASS: $platform amd64"
+          done
+          sha256sum -c <<'HASHES'
+          127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f  windows.archive
+          b126e9c46afc129590843203abe6774d81a4e973fc4d46bc835a1b00f6a68737  windows.proof
+          HASHES
+
+          tar -xzf linux.archive age/age age/age-keygen
+          age/age --version
+          mkdir -m 700 keys
+          for key in correct wrong; do
+            if ! age/age-keygen -o "keys/$key" >/dev/null 2>&1; then
+              echo 'Trial key generation failed'
+              exit 1
+            fi
+          done
+          recipient=$(age/age-keygen -y keys/correct 2>/dev/null)
+          [[ $recipient == age1pq1* ]]
+          printf '%s\n' 'Synthetic encryption test input' > input.txt
+          age/age -r "$recipient" -o ciphertext.age input.txt
+          age/age -d -i keys/correct -o restored.txt ciphertext.age
+          cmp input.txt restored.txt
+          sha256sum input.txt restored.txt
+          echo 'Post-quantum round trip PASS'
+
+          python3 - <<'PY'
+          from pathlib import Path
+          payload = Path("ciphertext.age").read_bytes()
+          Path("corrupt.age").write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+          Path("truncated.age").write_bytes(payload[:-1])
+          PY
+          expect_failure() {
+            if age/age -d -i "keys/$2" "$3" >/dev/null 2>&1; then
+              echo "FAIL: $1 was accepted"
+              exit 1
+            fi
+            echo "PASS: $1 was rejected"
+          }
+          expect_failure wrong-key wrong ciphertext.age
+          expect_failure corrupt-ciphertext correct corrupt.age
+          expect_failure truncated-ciphertext correct truncated.age
