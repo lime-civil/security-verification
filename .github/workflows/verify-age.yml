@@ -11,6 +11,7 @@ jobs:
         shell: bash
         env:
           GOENV: 'off'
+          GOFLAGS: -modcacherw
           GOTOOLCHAIN: local
           GOPROXY: https://proxy.golang.org
           GOSUMDB: sum.golang.org
